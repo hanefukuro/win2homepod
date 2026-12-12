@@ -21,6 +21,7 @@ public sealed class LoopbackAudioSource : IAudioSource
     private readonly int _sourceRate;
 
     private readonly object _lock = new();
+    private readonly CapturePreroll _preroll = new();
     private readonly short[] _ring = new short[TargetRate * 2 * 4]; // 4 s stereo
     private int _ringRead, _ringWrite, _ringCount;
     private long _droppedSamples, _underrunSamples, _lastCallbackTick;
@@ -118,10 +119,10 @@ public sealed class LoopbackAudioSource : IAudioSource
             _highWaterSamples = Math.Max(_highWaterSamples, _ringCount);
             // A transient scheduling pause must not leave seconds of stale audio
             // queued forever. Healthy 20 ms callbacks stay well below this limit.
-            const int maxQueuedSamples = TargetRate * 2 * 80 / 1000;
+            const int maxQueuedSamples = TargetRate * 2 * 120 / 1000;
             if (_ringCount > maxQueuedSamples)
             {
-                int drop = (_ringCount - TargetRate * 2 * 40 / 1000) & ~1;
+                int drop = (_ringCount - CapturePreroll.TargetSamples) & ~1;
                 _ringRead = (_ringRead + drop) % _ring.Length;
                 _ringCount -= drop;
                 Interlocked.Add(ref _droppedSamples, drop);
@@ -133,6 +134,11 @@ public sealed class LoopbackAudioSource : IAudioSource
     {
         lock (_lock)
         {
+            if (_preroll.ShouldWait(_ringCount, interleavedStereo.Length))
+            {
+                interleavedStereo.Clear();
+                return; // intentional startup silence, not an underrun
+            }
             int available = Math.Min(_ringCount, interleavedStereo.Length);
             for (int i = 0; i < available; i++)
             {
@@ -163,5 +169,24 @@ public sealed class LoopbackAudioSource : IAudioSource
     {
         protected override AudioClientStreamFlags GetAudioClientStreamFlags() =>
             base.GetAudioClientStreamFlags() | AudioClientStreamFlags.Loopback;
+    }
+}
+
+// Keep the RTP clock running while building a cushion after idle or starvation.
+// Bound the wait in output samples so even a single short sound is drained.
+internal sealed class CapturePreroll
+{
+    internal const int TargetSamples = 44100 * 2 * 50 / 1000;
+    private int _remaining = TargetSamples;
+
+    internal bool ShouldWait(int queued, int requested)
+    {
+        if (_remaining > 0 && queued > 0 && queued < TargetSamples)
+        {
+            _remaining -= requested;
+            return true;
+        }
+        _remaining = queued < requested ? TargetSamples : 0;
+        return false;
     }
 }

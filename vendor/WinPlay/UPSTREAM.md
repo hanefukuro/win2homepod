@@ -12,5 +12,17 @@ Local engine changes (2026-10-16):
   and RTP-to-PTP playback mapping; receiver latency diagnostics and public
   retransmit/send-failure counters. Channel routing and pairing are unchanged.
 - `Audio/LoopbackAudioSource.cs`: explicit WASAPI endpoint, 20 ms event-driven
-  capture, bounded live queue (80 ms maximum before catch-up to 40 ms), and
+  capture, bounded preroll (50 ms target), live queue trimming from over 120 ms to 50 ms, and
   queue/drop/underrun/callback-gap telemetry.
+
+Local engine changes (2026-10-22, issue #7):
+- `Raop/RtpTimeline.cs`: immutable content-sample to monotonic-clock mapping,
+  absolute packet deadlines, and PTP sync packets derived from a single clock
+  sample rather than the packet-delivery counter. Signed calculations cover
+  announcements before startup and modular RTP timestamps cover wraparound.
+- `Raop/RaopSession.cs`: separate receiver preparation from audio-pump startup;
+  accept a shared timeline for coordinated playback. The single-receiver API
+  remains available. PTP latency-field spacing and legacy NTP sync are unchanged.
+- `Raop/GroupSession.cs`: prepare receivers and create every audio branch before
+  starting members on the same timeline, retaining best-effort member failures.
+- `WinPlay.Core.csproj`: expose internals to the hardware-free timing test assembly.

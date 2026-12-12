@@ -139,12 +139,27 @@ public sealed class GroupSession : IAsyncDisposable
     public async Task StartStreamingAsync(IAudioSource source, double volumeDb = -18)
     {
         _broadcast = new BroadcastAudioSource(source);
+        var prepared = new List<(Member Member, RaopSession Session)>();
         foreach (var (member, session) in _members)
         {
             try
             {
-                await session.StartStreamingAsync(_broadcast.CreateBranch(), volumeDb).ConfigureAwait(false);
+                await session.PrepareStreamingAsync(volumeDb).ConfigureAwait(false);
+                prepared.Add((member, session));
             }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                StageChanged?.Invoke(member.Name, $"streaming start failed: {ex.Message}");
+            }
+        }
+        // Register every branch before any pump can consume content, then use
+        // one origin regardless of per-receiver preparation or launch delays.
+        var branches = prepared.Select(_ => _broadcast.CreateBranch()).ToArray();
+        var timeline = RtpTimeline.StartAfter(TimeSpan.FromMilliseconds(20));
+        for (int i = 0; i < prepared.Count; i++)
+        {
+            var (member, session) = prepared[i];
+            try { session.StartStreaming(branches[i], timeline); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 StageChanged?.Invoke(member.Name, $"streaming start failed: {ex.Message}");

@@ -125,7 +125,7 @@ internal sealed class AudioSession : IAsyncDisposable
     public int Count => sessions.Count;
     public long Retransmits => sessions.Sum(s => s.RetransmitRequests);
     public long SendFailures => sessions.Sum(s => s.AudioSendFailures);
-    public string ReceiverHealth => string.Join(";", sessions.Select((s, i) => $"{receiverNames[i]}:packets={s.FramesSent},rtx={s.RetransmitRequests},send_errors={s.AudioSendFailures}"));
+    public string ReceiverHealth => string.Join(";", sessions.Select((s, i) => $"{receiverNames[i]}:packets={s.FramesSent},rtx={s.RetransmitRequests},send_errors={s.AudioSendFailures},late_over_20ms={s.LatePackets}"));
 
     public async Task Start(IReadOnlyList<AirPlayDevice> devices, double db, bool tone, int latencyMs, MMDevice? captureDevice, CancellationToken ct)
     {
@@ -141,13 +141,18 @@ internal sealed class AudioSession : IAsyncDisposable
             session.Faulted += ex => Fault?.Invoke(ex);
         }
         ct.ThrowIfCancellationRequested();
+        // Finish receiver round-trips before capture and the group's shared start.
+        await Task.WhenAll(sessions.Select(s => s.PrepareStreamingAsync(db)));
+        ct.ThrowIfCancellationRequested();
         IAudioSource source = tone ? new ChannelTestAudioSource(0.3) : (Meter = new MeteredSource(captureDevice));
         if (captureDevice is not null && Meter is not null)
             Meter.Gain = captureDevice.AudioEndpointVolume.Mute ? 0 : captureDevice.AudioEndpointVolume.MasterVolumeLevelScalar;
         broadcast = new BroadcastAudioSource(source);
         // Create all branches before any pump starts, so both begin with the same sample.
         var branches = sessions.Select(_ => broadcast.CreateBranch()).ToArray();
-        await Task.WhenAll(sessions.Select((s, i) => s.StartStreamingAsync(branches[i], db)));
+        var timeline = RtpTimeline.StartAfter(TimeSpan.FromMilliseconds(20));
+        for (int i = 0; i < sessions.Count; i++)
+            sessions[i].StartStreaming(branches[i], timeline);
         ct.ThrowIfCancellationRequested();
         Program.Log($"STREAM READY receivers={Count} source={(tone ? "channel-test" : captureDevice?.FriendlyName ?? "WASAPI loopback")} volume={db}dB latency_ms={latencyMs} capture_buffer_target_ms={LoopbackAudioSource.CaptureBufferTargetMs}");
     }
@@ -181,10 +186,10 @@ internal sealed record LatencyItem(int Milliseconds)
     public override string ToString() => $"{Milliseconds} ms{(Milliseconds < 250 ? "（実験設定）" : Milliseconds == 2000 ? "（従来設定）" : "")}";
 }
 
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private readonly CheckedListBox targets = new() { CheckOnClick = true, Height = 90, Dock = DockStyle.Fill };
-    private readonly Label state = new() { Text = "HomePod mini を探しています…", AutoSize = true, MaximumSize = new Size(630, 0) };
+    private readonly Label state = new() { Text = "HomePod を探しています…", AutoSize = true, MaximumSize = new Size(630, 0) };
     private readonly Label sourceLabel = new() { AutoSize = true };
     private readonly Label stats = new() { AutoSize = true, Text = "停止中" };
     private readonly Label volumeLabel = new() { AutoSize = true, Text = "HomePod 音量: -18 dB" };
@@ -218,46 +223,24 @@ internal sealed class MainForm : Form
     {
         this.autoConnect = autoConnect;
         this.stopSignal = stopSignal;
-        Text = "Win2HomePod — Windows → HomePod mini";
-        Font = new Font("Yu Gothic UI", 10);
-        ClientSize = new Size(710, 630);
-        MinimumSize = new Size(700, 660);
-        StartPosition = FormStartPosition.CenterScreen;
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), ColumnCount = 1, RowCount = 12 };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.Controls.Add(new Label { Text = "Windowsの音を、HomePodへ。", Font = new Font(Font.FontFamily, 16, FontStyle.Bold), AutoSize = true });
-        layout.Controls.Add(new Label { Text = "出力先（複数選択できます）", AutoSize = true, Margin = new Padding(0, 16, 0, 6) });
-        layout.Controls.Add(targets);
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 100));
-        layout.Controls.Add(sourceLabel);
-        layout.Controls.Add(virtualOutput);
-        layout.Controls.Add(localPlayback);
+        BuildLayout();
         latency.Items.AddRange(AppSettings.SupportedLatencies.Select(ms => (object)new LatencyItem(ms)).ToArray());
         latency.SelectedIndex = Array.IndexOf(AppSettings.SupportedLatencies, settings.LatencyMs);
         volume.Value = settings.VolumeDb;
-        volumeLabel.Text = $"HomePod 音量: {volume.Value} dB";
-        var latencyRow = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        latencyRow.Controls.AddRange([new Label { Text = "再生待ち時間", AutoSize = true }, latency]);
-        layout.Controls.Add(latencyRow);
-        layout.Controls.Add(volumeLabel);
-        layout.Controls.Add(volume);
-        var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = false };
-        buttons.Controls.AddRange([connect, stop, test, refresh]);
-        layout.Controls.Add(buttons);
-        var statusPanel = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, Dock = DockStyle.Fill };
-        statusPanel.Controls.AddRange([state, stats]);
-        layout.Controls.Add(statusPanel);
-        layout.Controls.Add(new Label { Text = "音が途切れる場合は1秒または2秒に戻して再送信してください。\n仮想出力の切替にはVB-CABLEを別途インストールしてください。\n閉じると送信を停止し、元の出力デバイスへ戻します。", AutoSize = true, ForeColor = Color.DimGray });
-        Controls.Add(layout);
+        volumeLabel.Text = $"{volume.Value} dB";
         tray = new TrayController(this, () => StartAudio(false), () => StopAudio());
         connect.Click += async (_, _) => await StartAudio(false);
         stop.Click += async (_, _) => await StopAudio();
         test.Click += async (_, _) => await StartAudio(true);
         refresh.Click += async (_, _) => await Discover();
         virtualOutput.CheckedChanged += (_, _) => localPlayback.Visible = !virtualOutput.Checked;
-        volume.ValueChanged += (_, _) => volumeLabel.Text = $"HomePod 音量: {volume.Value} dB";
+        volume.ValueChanged += (_, _) => volumeLabel.Text = $"{volume.Value} dB";
+        targets.ItemCheck += (_, _) =>
+        {
+            if (IsHandleCreated && !IsDisposed)
+                BeginInvoke(() => { if (!IsDisposed) UpdateSelection(); });
+        };
+        latency.SelectedIndexChanged += (_, _) => UpdateLatencyHint();
         volume.MouseUp += async (_, _) => await ApplyVolume();
         volume.KeyUp += async (_, _) => await ApplyVolume();
         timer.Tick += (_, _) => Tick();
@@ -283,6 +266,10 @@ internal sealed class MainForm : Form
                 }
             }
         };
+        state.TextChanged += (_, _) => UpdateStatusAppearance();
+        UpdateLatencyHint();
+        UpdateSelection();
+        UpdateStatusAppearance();
         FormClosing += async (_, e) =>
         {
             if (allowClose) return;
@@ -321,8 +308,10 @@ internal sealed class MainForm : Form
     private async Task Discover()
     {
         busy = true;
-        connect.Enabled = test.Enabled = refresh.Enabled = false;
-        state.Text = "HomePod mini を探しています…";
+        SetControls(true);
+        stop.Enabled = false;
+        UpdateSelection();
+        state.Text = "HomePod を探しています…";
         try
         {
             var selected = targets.Items.Count == 0 ? settings.TargetDeviceIds.ToHashSet() : targets.CheckedItems.Cast<DeviceItem>().Select(i => i.Device.DeviceId).ToHashSet();
@@ -345,10 +334,10 @@ internal sealed class MainForm : Form
             targets.Items.Clear();
             foreach (var device in devices) targets.Items.Add(new DeviceItem(device), selected.Contains(device.DeviceId));
             Program.Log($"DISCOVERY count={devices.Length} elapsed_ms={discoveryStarted.ElapsedMilliseconds} devices={string.Join(", ", devices.Select(d => d.Name))}");
-            state.Text = devices.Length == 0 ? "HomePodが見つかりません。同じLANに接続して再検出してください。" : $"{devices.Length}台を検出しました。送信を開始できます。";
+            state.Text = devices.Length == 0 ? "HomePodが見つかりません。同じLANに接続して再検出してください。" : $"{devices.Length}台を検出しました。出力先を選んで送信できます。";
         }
         catch (Exception ex) { state.Text = ex.Message; Program.Log(ex.ToString()); }
-        finally { busy = false; connect.Enabled = test.Enabled = targets.Items.Count > 0; refresh.Enabled = true; }
+        finally { busy = false; SetControls(false); UpdateSelection(); }
     }
 
     private async Task StartAudio(bool tone)
@@ -358,8 +347,8 @@ internal sealed class MainForm : Form
         if (devices.Length == 0) { state.Text = "出力先を選択してください。"; return; }
         busy = true;
         faulted = false;
-        SetControls(true);
         connecting = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        SetControls(true);
         try
         {
             settings.LatencyMs = ((LatencyItem)latency.SelectedItem!).Milliseconds;
@@ -369,7 +358,8 @@ internal sealed class MainForm : Form
             settings.Save();
             usingCable = !tone && virtualOutput.Checked && cableDevice is not null;
             audio = new AudioSession();
-            audio.Status = text => { if (IsHandleCreated && !IsDisposed) BeginInvoke(() => { if (busy) state.Text = text; }); };
+            state.Text = "選択したHomePodに接続しています…";
+            audio.Status = _ => { if (IsHandleCreated && !IsDisposed) BeginInvoke(() => { if (busy) state.Text = "HomePodに接続しています…"; }); };
             audio.Fault = ex => { Program.Log($"SESSION FAULT: {ex}"); faulted = true; };
             await audio.Start(devices, volume.Value, tone, settings.LatencyMs, usingCable ? cableDevice : null, connecting.Token);
             if (usingCable)
@@ -429,11 +419,15 @@ internal sealed class MainForm : Form
     }
     private void SetControls(bool active)
     {
-        connect.Enabled = test.Enabled = refresh.Enabled = targets.Enabled = !active;
+        refresh.Enabled = targets.Enabled = !active;
+        connect.Enabled = test.Enabled = !active && targets.CheckedItems.Count > 0;
         stop.Enabled = active;
         virtualOutput.Enabled = !active && cableDevice is not null;
         latency.Enabled = !active;
         volume.Enabled = !busy;
+        stop.Text = busy && connecting is not null ? "キャンセル" : "停止";
+        tray.SetActions(connect.Enabled, active && !stopping && (!busy || connecting is not null));
+        UpdateStatusAppearance();
     }
     private async void Tick()
     {

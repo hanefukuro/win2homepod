@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 using System.Buffers.Binary;
-using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -53,6 +52,7 @@ public sealed class RaopSession : IAsyncDisposable
     private IPEndPoint? _receiverData;
     private IPEndPoint? _receiverControl;
     private AudioPacketCrypto? _audioCrypto;
+    private RtpTimeline? _timeline;
     private Thread? _pumpThread;
     private volatile bool _stopped;
 
@@ -71,6 +71,8 @@ public sealed class RaopSession : IAsyncDisposable
     public long FramesSent => Interlocked.Read(ref _framesSent);
     public long RetransmitRequests => Interlocked.Read(ref _resendRequests);
     public long AudioSendFailures => Interlocked.Read(ref _audioSendFailures);
+    private long _latePackets;
+    public long LatePackets => Interlocked.Read(ref _latePackets);
     public TimeSpan Elapsed => TimeSpan.FromSeconds(FramesSent * 352.0 / SampleRate);
 
     private RaopSession(bool usePtp, int latencyMs = 2000)
@@ -347,9 +349,28 @@ public sealed class RaopSession : IAsyncDisposable
 
     public async Task StartStreamingAsync(IAudioSource source, double volumeDb = -18)
     {
-        await SetVolumeAsync(volumeDb, _cts.Token).ConfigureAwait(false);
+        await PrepareStreamingAsync(volumeDb).ConfigureAwait(false);
+        StartStreaming(source, RtpTimeline.StartAfter(TimeSpan.FromMilliseconds(20)));
+    }
 
+    /// <summary>Complete receiver round-trips before selecting a group's common start.</summary>
+    public async Task PrepareStreamingAsync(double volumeDb = -18)
+    {
+        if (_stopped || _audioCrypto is not null)
+            throw new InvalidOperationException("Session is stopped or already prepared");
+        await SetVolumeAsync(volumeDb, _cts.Token).ConfigureAwait(false);
+        _cts.Token.ThrowIfCancellationRequested();
         _audioCrypto = new AudioPacketCrypto(_hap!.AudioKey);
+    }
+
+    /// <summary>Launch a prepared session on the same timeline as the other receivers.</summary>
+    public void StartStreaming(IAudioSource source, RtpTimeline timeline)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(timeline);
+        if (_stopped || _audioCrypto is null || _pumpThread is not null)
+            throw new InvalidOperationException("Session must be prepared and not already streaming");
+        _timeline = timeline;
         _loops.Add(Task.Run(() => SyncLoopAsync(_cts.Token)));
         _loops.Add(Task.Run(() => FeedbackLoopAsync(_cts.Token)));
 
@@ -408,16 +429,16 @@ public sealed class RaopSession : IAsyncDisposable
         timeBeginPeriod(1);
         try
         {
-            var sw = Stopwatch.StartNew();
+            var timeline = _timeline!;
             Span<short> samples = stackalloc short[352 * 2];
             bool first = true;
             while (!_stopped)
             {
-                double dueMs = _framesSent * 352000.0 / SampleRate;
-                double nowMs = sw.Elapsed.TotalMilliseconds;
-                if (nowMs < dueMs)
+                ulong due = timeline.PacketDeadlineNanoseconds(Interlocked.Read(ref _framesSent));
+                long remainingNs = unchecked((long)(due - MonotonicClock.NowNanoseconds));
+                if (remainingNs > 0)
                 {
-                    int sleep = (int)(dueMs - nowMs);
+                    int sleep = (int)Math.Min(100, remainingNs / 1_000_000);
                     if (sleep >= 2) Thread.Sleep(sleep - 1);
                     continue;
                 }
@@ -431,6 +452,8 @@ public sealed class RaopSession : IAsyncDisposable
                 try
                 {
                     _audioSocket!.SendTo(packet, _receiverData!);
+                    if (MonotonicClock.NowNanoseconds > due + 20_000_000)
+                        Interlocked.Increment(ref _latePackets);
                 }
                 catch (SocketException ex)
                 {
@@ -461,19 +484,18 @@ public sealed class RaopSession : IAsyncDisposable
         byte[] pkt = new byte[_usePtp ? 28 : 20];
         while (!ct.IsCancellationRequested)
         {
-            uint nowTs = (uint)(_startTimestamp + (ulong)Interlocked.Read(ref _framesSent) * 352);
-            pkt[0] = first ? (byte)0x90 : (byte)0x80;
             if (_usePtp)
             {
-                pkt[1] = 0xD7; // PT 215 time announce
-                BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(2), 0x0006);
-                BinaryPrimitives.WriteUInt32BigEndian(pkt.AsSpan(4), unchecked(nowTs - (uint)_latencyFrames));
-                BinaryPrimitives.WriteUInt64BigEndian(pkt.AsSpan(8), MonotonicClock.NowNanoseconds);
-                BinaryPrimitives.WriteUInt32BigEndian(pkt.AsSpan(16), unchecked(nowTs - (uint)Math.Min(11025, _latencyFrames)));
-                BinaryPrimitives.WriteUInt64BigEndian(pkt.AsSpan(20), _ptp!.ClockId);
+                // Read the clock once and extrapolate the immutable content line.
+                // Delivery progress and task wake-up phase must not re-anchor it.
+                ulong now = MonotonicClock.NowNanoseconds;
+                _timeline!.WritePtpSyncPacket(pkt, first, now, _startTimestamp, _latencyFrames, _ptp!.ClockId);
             }
             else
             {
+                // Keep the legacy NTP wire mapping outside the PTP timing fix.
+                uint nowTs = (uint)(_startTimestamp + (ulong)Interlocked.Read(ref _framesSent) * 352);
+                pkt[0] = first ? (byte)0x90 : (byte)0x80;
                 pkt[1] = 0xD4;
                 BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(2), 0x0007);
                 BinaryPrimitives.WriteUInt32BigEndian(pkt.AsSpan(4), unchecked(nowTs - (uint)_latencyFrames));
